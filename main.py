@@ -1,115 +1,184 @@
-import bisect, json, math, os, statistics as st
+"""Vibration trend classification and onset estimation.
+
+Reads one JSON line per file in MAKEFUN_INPUT_DIR, carrying "timestamps"
+and "values", and writes one JSON line per file in MAKEFUN_OUTPUT_DIR,
+same stem, carrying "label" and "onset_time". Labels: sustained_rise,
+step_stable, spike_recovery, no_change, insufficient_data.
+
+How it works, in outline. Amplitudes are handled in log10 space, because
+level shifts are multiplicative. The sensor idles near a low floor, so the
+readings on the active level are separated from the floor by the widest
+gap in the sorted log amplitudes, with a temporal-interleaving test for
+floor readings mixed into an active stretch. A median filter smooths the
+active series; a robust baseline comes from its first quarter, and a
+departure is the first smoothed reading that clears a noise-adaptive
+limit, confirmed by the raw readings that follow it. A short tail at the
+very end is not enough evidence, a tail that falls back toward the
+baseline is a spike, and a tail that keeps climbing is a sustained rise
+rather than a step. Pure Python 3.13 standard library.
+"""
+
+import bisect
+import json
+import math
+import os
+import statistics
 
 
-def med(a):
-    return st.median(a)
+def _median(values):
+    """Median of a non-empty sequence."""
+    return statistics.median(values)
 
 
-def classify(t, y):
-    n = len(y)
-    z = [math.log10(v) for v in y]
-    act = list(range(n))
-    zs = sorted(z)
+def _floor_active(times, logs):
+    """Indices of the readings on the active level; floor readings removed.
+
+    Scans the gaps between consecutive sorted log amplitudes. A gap is a
+    candidate floor boundary only when it is at least 0.15 wide and the
+    median of the readings below it is under log10(0.2). A wide gap
+    (0.5 or more) splits outright; a narrower one splits only when at
+    least three low readings fall within 1.5 days of a high reading and
+    those hits span more than 14 days, which shows the two levels are
+    interleaved in time rather than sequential. If no gap qualifies, every
+    reading counts as active.
+    """
+    n = len(logs)
+    ordered = sorted(logs)
     for i in range(n - 1):
-        g = zs[i + 1] - zs[i]
-        if g < 0.15:
+        gap = ordered[i + 1] - ordered[i]
+        if gap < 0.15:
             continue
-        if med([v for v in z if v <= zs[i]]) >= math.log10(0.2):
+        low_median = _median([v for v in logs if v <= ordered[i]])
+        if low_median >= math.log10(0.2):
             continue
-        if g >= 0.5:
-            act = [k for k in range(n) if z[k] > zs[i]]
-            break
-        lt = sorted(t[k] for k in range(n) if z[k] <= zs[i])
-        ht = sorted(t[k] for k in range(n) if z[k] > zs[i])
-        cnt = 0
-        first = None
-        last = None
-        for v in lt:
-            j = bisect.bisect_left(ht, v)
-            hit = (j < len(ht) and ht[j] - v < 1.5) or (j > 0 and v - ht[j - 1] < 1.5)
-            if hit:
-                cnt += 1
-                if first is None:
-                    first = v
-                last = v
-        if cnt >= 3 and last - first > 14:
-            act = [k for k in range(n) if z[k] > zs[i]]
-            break
-    ta = [t[k] for k in act]
-    za = [z[k] for k in act]
-    m = len(ta)
-    if m < 15 or ta[-1] - ta[0] < 14:
-        return "insufficient_data", None
-    w = max(3, min(9, m // 3))
-    if w % 2 == 0:
-        w += 1
-    h = w // 2
-    L = [med(za[max(0, i - h):i + h + 1]) for i in range(m)]
-    q = max(3, m // 4)
-    B0 = med(L[:q])
-    total = max(L) - B0
-    if total < 0.05:
-        return "no_change", None
-    noise = med([abs(v - B0) for v in L[:q]]) or 0.02
-    thr = B0 + max(0.04, 0.06 * total, min(3 * noise, 0.25 * total))
-    dep = -1
-    for i in range(m):
-        nxt = za[i + 1:i + 11]
-        conf = nxt and (med(nxt) > thr or sum(1 for v in nxt[:5] if v > thr) >= 3)
-        if L[i] > thr and conf:
-            dep = i
-            break
-    if dep < 0:
-        return "no_change", None
-    onset = (ta[dep - 1] + ta[dep]) / 2 if dep > 0 else ta[0]
-    tail_n = m - dep
-    post = L[dep:]
-    tail = L[max(dep, m - max(3, m // 7)):]
-    E = med(tail)
-    pre = med(L[max(0, dep - 10):dep]) if dep > 0 else B0
-    if tail_n < 7 or ta[-1] - ta[dep] < 14:
-        if 2 <= tail_n <= 5 and ta[-1] - onset < 7 and za[-1] >= za[dep] - 0.1:
-            return "insufficient_data", None
-        if E <= pre + 0.05:
-            return "no_change", None
-        return "insufficient_data", None
-    if E <= pre + 0.18 and max(post) - E >= 0.10:
-        hi = [k for k in range(dep, m) if za[k] > E + 0.10]
-        if len(hi) >= 5 and ta[hi[-1]] - ta[hi[0]] >= 2:
-            return "spike_recovery", onset
-    cut = dep + int(0.2 * tail_n)
-    seg = L[cut:]
-    if med(seg) <= pre + 0.06:
-        return "no_change", None
-    segt = ta[cut:]
-    if len(seg) >= 4 and segt[-1] > segt[0]:
-        sx = sum(segt)
-        sy = sum(seg)
-        sxx = sum(v * v for v in segt)
-        sxy = sum(a * b for a, b in zip(segt, seg))
-        nn = len(seg)
-        dn = nn * sxx - sx * sx
-        sl = (nn * sxy - sx * sy) / dn if dn else 0.0
-        rise = sl * (segt[-1] - segt[0])
+        if gap >= 0.5:
+            return [k for k in range(n) if logs[k] > ordered[i]]
+        low_times = sorted(times[k] for k in range(n) if logs[k] <= ordered[i])
+        high_times = sorted(times[k] for k in range(n) if logs[k] > ordered[i])
+        hits = 0
+        first_hit = None
+        last_hit = None
+        for v in low_times:
+            j = bisect.bisect_left(high_times, v)
+            near = (j < len(high_times) and high_times[j] - v < 1.5) or \
+                   (j > 0 and v - high_times[j - 1] < 1.5)
+            if near:
+                hits += 1
+                if first_hit is None:
+                    first_hit = v
+                last_hit = v
+        if hits >= 3 and last_hit - first_hit > 14:
+            return [k for k in range(n) if logs[k] > ordered[i]]
+    return list(range(n))
+
+
+def _smooth(series):
+    """Median filter; window is the odd width nearest a third of the data."""
+    m = len(series)
+    width = max(3, min(9, m // 3))
+    if width % 2 == 0:
+        width += 1
+    half = width // 2
+    return [_median(series[max(0, i - half):i + half + 1]) for i in range(m)]
+
+
+def _departure(smoothed, raw, limit):
+    """First index where the smoothed series clears the limit, confirmed.
+
+    A departure only counts when the raw readings after it support it:
+    their median clears the limit, or at least three of the next five do.
+    Returns the index, or None when there is no confirmed departure.
+    """
+    for i, v in enumerate(smoothed):
+        if v <= limit:
+            continue
+        ahead = raw[i + 1:i + 11]
+        if ahead and (_median(ahead) > limit
+                      or sum(1 for x in ahead[:5] if x > limit) >= 3):
+            return i
+    return None
+
+
+def analyse(times, values):
+    """Classify one series; returns a dict with label and onset_time."""
+    logs = [math.log10(v) for v in values]
+    active = _floor_active(times, logs)
+    at = [times[i] for i in active]
+    az = [logs[i] for i in active]
+    n = len(active)
+    if n < 15 or at[-1] - at[0] < 14:
+        return {"label": "insufficient_data", "onset_time": None}
+    smoothed = _smooth(az)
+    quarter = max(3, n // 4)
+    base = _median(smoothed[:quarter])
+    span = max(smoothed) - base
+    if span < 0.05:
+        return {"label": "no_change", "onset_time": None}
+    noise = _median([abs(v - base) for v in smoothed[:quarter]]) or 0.02
+    limit = base + max(0.04, 0.06 * span, min(3 * noise, 0.25 * span))
+    start = _departure(smoothed, az, limit)
+    if start is None:
+        return {"label": "no_change", "onset_time": None}
+    if start == 0:
+        onset = at[0]
     else:
-        rise = 0.0
-    if rise >= 0.10:
-        return "sustained_rise", onset
-    return "step_stable", onset
+        onset = (at[start - 1] + at[start]) / 2.0
+    remaining = n - start
+    after = smoothed[start:]
+    recent = smoothed[max(start, n - max(3, n // 7)):]
+    level_now = _median(recent)
+    if start > 0:
+        before = _median(smoothed[max(0, start - 10):start])
+    else:
+        before = base
+    if remaining < 7 or at[-1] - at[start] < 14:
+        if 2 <= remaining <= 5 and at[-1] - onset < 7 \
+                and az[-1] >= az[start] - 0.1:
+            return {"label": "insufficient_data", "onset_time": None}
+        if level_now <= before + 0.05:
+            return {"label": "no_change", "onset_time": None}
+        return {"label": "insufficient_data", "onset_time": None}
+    if level_now <= before + 0.18 and max(after) - level_now >= 0.10:
+        high = [k for k in range(start, n) if az[k] > level_now + 0.10]
+        if len(high) >= 5 and at[high[-1]] - at[high[0]] >= 2:
+            return {"label": "spike_recovery", "onset_time": onset}
+    cut = start + int(0.2 * remaining)
+    segment = smoothed[cut:]
+    if _median(segment) <= before + 0.06:
+        return {"label": "no_change", "onset_time": None}
+    segment_times = at[cut:]
+    if len(segment) >= 4 and segment_times[-1] > segment_times[0]:
+        sx = sum(segment_times)
+        sy = sum(segment)
+        sxx = sum(v * v for v in segment_times)
+        sxy = sum(a * b for a, b in zip(segment_times, segment))
+        count = len(segment)
+        denom = count * sxx - sx * sx
+        slope = (count * sxy - sx * sy) / denom if denom else 0.0
+        climb = slope * (segment_times[-1] - segment_times[0])
+    else:
+        climb = 0.0
+    if climb >= 0.10:
+        return {"label": "sustained_rise", "onset_time": onset}
+    return {"label": "step_stable", "onset_time": onset}
 
 
 def main():
-    inp = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    outp = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    fn = None
-    for f in sorted(os.listdir(inp)):
-        if f.endswith(".in"):
-            fn = f
-            break
-    d = json.load(open(os.path.join(inp, fn)))
-    label, onset = classify(d["timestamps"], d["values"])
-    with open(os.path.join(outp, fn[:-3] + ".out"), "w") as f:
-        f.write(json.dumps({"label": label, "onset_time": onset}))
+    """Read every .in file, classify it, write the matching .out file."""
+    indir = os.getenv("MAKEFUN_INPUT_DIR") or "/input"
+    outdir = os.getenv("MAKEFUN_OUTPUT_DIR") or "/output"
+    os.makedirs(outdir, exist_ok=True)
+    for name in sorted(os.listdir(indir)):
+        if not name.endswith(".in"):
+            continue
+        with open(os.path.join(indir, name), encoding="utf-8") as fh:
+            payload = json.loads(fh.readline())
+        result = analyse(payload["timestamps"], payload["values"])
+        stem = name[:-3]
+        with open(os.path.join(outdir, stem + ".out"), "w",
+                  encoding="utf-8") as fh:
+            fh.write(json.dumps(result) + "\n")
 
 
-main()
+if __name__ == "__main__":
+    main()
