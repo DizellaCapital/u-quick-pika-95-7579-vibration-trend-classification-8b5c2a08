@@ -1,4 +1,4 @@
-import json,os
+import os,json
 O=os.environ.get('MAKEFUN_OUTPUT_DIR','/output')
 m=lambda a:sorted(a)[len(a)//2]
 def c(t,v):
